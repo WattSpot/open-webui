@@ -547,7 +547,7 @@ async def list_machines(request: Request, user=Depends(get_verified_user)):
             'name': connection.get('name', ''),
             'template_id': connection.get('template_id'),
             'scope': connection.get('scope'),
-            'config': {'chat_uploads': machine_chat_uploads(connection)},
+            'config': {'chat_uploads': machine_chat_uploads(connection), 'previews': [{key: item[key] for key in ('id', 'label', 'url')} for item in (connection.get('config') or {}).get('previews', []) if isinstance(item, dict) and all(isinstance(item.get(key), str) for key in ('id', 'label', 'url'))]},
         }
         for connection in connections
         if connection.get('enabled', True)

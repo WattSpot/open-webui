@@ -277,6 +277,7 @@ export type MachineServer = {
 	name: string;
 	config?: {
 		chat_uploads?: 'default' | 'filesystem';
+		previews?: import('$lib/utils/previewAnnotations').Preview[];
 		[key: string]: unknown;
 	};
 };

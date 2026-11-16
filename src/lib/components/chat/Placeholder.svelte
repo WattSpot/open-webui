@@ -1,6 +1,9 @@
 <script lang="ts">
 	import type { MachineContext } from '$lib/types';
 	import type { Writable } from 'svelte/store';
+	import type { PreviewAnnotation } from '$lib/utils/previewAnnotations';
+	export let annotations: PreviewAnnotation[] = [];
+	export let removeAnnotation: (id: string) => void = () => {};
 	import { toast } from 'svelte-sonner';
 	import { marked } from 'marked';
 	import DOMPurify from 'dompurify';
