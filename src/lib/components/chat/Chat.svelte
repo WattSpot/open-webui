@@ -394,6 +394,8 @@
 	let contextUsage = null;
 
 	const normalizeSelectedModels = (modelIds: string[] = []) => {
+		if ($config?.default_agent_provider && modelIds.some((id) => id.startsWith('agent:')))
+			return modelIds;
 		if (
 			isMachineAvailable($selectedMachineId) &&
 			modelIds.some(
@@ -720,11 +722,11 @@
 			toast.error('Wait for the current request or remove a draft comment.');
 			return false;
 		}
-		if (terminalId !== $selectedTerminalId) {
+		if (terminalId !== $selectedMachineId) {
 			toast.error('Select the Workbot that owns this preview.');
 			return false;
 		}
-		const directory = agentDirectory(history) ?? terminalContext?.currentDirectory;
+		const directory = agentDirectory(history) ?? machineContext?.currentDirectory;
 		if (
 			(Object.keys(history.messages).length && !agentDirectory(history)) ||
 			(directory && !matchesPreviewRoot(selection.root, directory))
@@ -732,7 +734,7 @@
 			toast.error('Preview uses a different checkout. Start a new chat for that checkout.');
 			return false;
 		}
-		terminalContext = { terminalId, currentDirectory: selection.root };
+		machineContext = { machineId: terminalId, currentDirectory: selection.root };
 		annotations = [...annotations, { ...selection, terminalId, comment, id: uuidv4() }];
 		void saveDraft(getChatInputDraft(), getDraftChatId(), false);
 		return true;
@@ -1085,8 +1087,8 @@
 			prompt = input.prompt ?? '';
 			annotations = restoreAnnotations(input.annotations);
 			if (!Object.keys(history.messages).length && annotations.length)
-				terminalContext = {
-					terminalId: annotations[0].terminalId,
+				machineContext = {
+					machineId: annotations[0].terminalId,
 					currentDirectory: annotations[0].root
 				};
 			messageInput?.setText(prompt);
@@ -3576,7 +3578,9 @@
 					if (signal.aborted) return;
 					machines.set(servers);
 				}
-				const machineId = machineIdOf(chatContent);
+				const savedAgent = selectedModels[0]?.startsWith('agent:') ? selectedModels[0] : null;
+				const machineId = machineIdOf(chatContent) ??
+					($config?.default_agent_provider && savedAgent ? decodeURIComponent(savedAgent.split(':')[1]) : null);
 				const previousEnvironment = getAgentEnvironment();
 				let agentModels: Promise<void> | null = null;
 				// A machine missing from the list may only be unreachable for now.
@@ -3598,7 +3602,9 @@
 						) {
 							agentModels = refreshAgentModels(null, signal);
 						}
-					} else selectedModels = selectedModels.filter((modelId) => !modelId.startsWith('agent:'));
+					} else if (!$config?.default_agent_provider) {
+						selectedModels = selectedModels.filter((modelId) => !modelId.startsWith('agent:'));
+					}
 				}
 
 				if (signal.aborted) return;
@@ -4863,23 +4869,20 @@
 			const model = targetModels[0];
 			if (notes.length && (targetModels.length !== 1 || model?.split(':')[2] !== 'codex'))
 				throw new Error('Select one Codex model from this Workbot to send your draft.');
-			if (model?.startsWith('agent:')) {
+			if (model?.startsWith('agent:') && (notes.length || $config?.default_agent_provider)) {
 				const terminalId = decodeURIComponent(model.split(':')[1]);
-				const connection = resolveTerminalConnection(
-					terminalId,
-					$terminalServers ?? [],
-					[],
-					localStorage.token
-				);
+				const connection = resolveMachineTarget(terminalId, $machines ?? [], localStorage.token, {
+					chatId: $chatId || null, modelId: model
+				});
 				if (
 					!connection ||
-					!(await getCwd(connection.baseUrl, connection.key, $chatId || undefined))
+					!(await getCwd(connection))
 				)
 					throw new Error(
 						'Workbot unavailable. Start it in Coder, then send again. Your draft is saved.'
 					);
-				if (!$models.some((item) => item.id === model)) await refreshAgentModels();
-				if (!$models.some((item) => item.id === model))
+				if (!$models?.some((item) => item.id === model)) await refreshAgentModels();
+				if (!$models?.some((item) => item.id === model))
 					throw new Error(
 						'Codex model unavailable in this Workbot. Select an available Codex model. Your draft is saved.'
 					);
@@ -4887,7 +4890,7 @@
 					notes.some(
 						(note) =>
 							note.terminalId !== terminalId ||
-							!matchesPreviewRoot(note.root, agentDirectory(owner) ?? terminalContext?.currentDirectory)
+							!matchesPreviewRoot(note.root, agentDirectory(owner) ?? machineContext?.currentDirectory)
 					)
 				)
 					throw new Error(

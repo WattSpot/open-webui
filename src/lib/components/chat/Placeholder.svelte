@@ -159,6 +159,8 @@
 
 {#snippet composer(defaultPlaceholder = '')}
 	<MessageInput
+		{annotations}
+		{removeAnnotation}
 		{selectedMachineId}
 		{machineSelectionEnabled}
 		{disabled}

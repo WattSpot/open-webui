@@ -4,11 +4,11 @@
 	import EllipsisHorizontal from '$lib/components/icons/EllipsisHorizontal.svelte';
 	import XMark from '$lib/components/icons/XMark.svelte';
 	import {
-		terminalRequest,
-		TerminalRequestError,
-		type TerminalConnection,
-		type TerminalProcessOutput
-	} from '$lib/apis/terminal';
+		machineRequest,
+		MachineRequestError,
+		type MachineTarget,
+		type MachineProcessOutput
+	} from '$lib/apis/machines';
 	import {
 		previewSelection,
 		type Preview,
@@ -16,8 +16,7 @@
 	} from '$lib/utils/previewAnnotations';
 	export let preview: Preview;
 	export let active: boolean;
-	export let connection: TerminalConnection;
-	export let chatId: string | null;
+	export let target: MachineTarget;
 	export let directory: string;
 	let launchState: 'idle' | 'waiting' | 'starting' | 'unavailable' = 'idle';
 	let startError = '';
@@ -43,14 +42,14 @@
 			signal.throwIfAborted();
 			const timeout = AbortSignal.timeout(Math.max(0, Math.min(5_000, deadline - Date.now())));
 			try {
-				await terminalRequest(connection, chatId, '/api/config', {
+				await machineRequest(target, '/api/config', {
 					signal: AbortSignal.any([signal, timeout])
 				});
 				return true;
 			} catch (error) {
 				signal.throwIfAborted();
 				const unavailable =
-					error instanceof TerminalRequestError && [502, 503, 504].includes(error.status);
+					error instanceof MachineRequestError && [502, 503, 504].includes(error.status);
 				if (!unavailable && !timeout.aborted) throw error;
 			}
 			await new Promise((resolve) => setTimeout(resolve, Math.min(2_000, deadline - Date.now())));
@@ -59,13 +58,13 @@
 	}
 
 	async function startPreview() {
-		const target =
+		const script =
 			preview.id === 'website'
 				? ['website:dev', 14321]
 				: preview.id === 'app'
 					? ['ws-app:dev', 5174]
 					: null;
-		if (!target || launching || ready) return;
+		if (!script || launching || ready) return;
 		const checkout = directory;
 		launchState = 'waiting';
 		portInUse = false;
@@ -79,16 +78,15 @@
 			signal.throwIfAborted();
 			if (ready) return;
 			launchState = 'starting';
-			let result = await terminalRequest<TerminalProcessOutput>(
-				connection,
-				chatId,
+			let result = await machineRequest<MachineProcessOutput>(
+				target,
 				'/execute?wait=1&tail=30',
 				{
 					method: 'POST',
 					headers: { 'Content-Type': 'application/json' },
 					signal,
 					body: JSON.stringify({
-						command: `corepack pnpm run ${target[0]}`,
+						command: `corepack pnpm run ${script[0]}`,
 						cwd: checkout,
 						env: { NO_COLOR: '1' }
 					})
@@ -98,7 +96,7 @@
 			while (true) {
 				const output = result.output.map((entry) => entry.data).join('');
 				if (result.status !== 'running') {
-					if (output.includes(`Port ${target[1]} is already in use`)) {
+					if (output.includes(`Port ${script[1]} is already in use`)) {
 						portInUse = true;
 						reloadPreview();
 						return;
@@ -107,7 +105,7 @@
 				}
 				// Both Astro and Vite print their local URL once the server is listening.
 				if (
-					['localhost', '127.0.0.1'].some((host) => output.includes(`http://${host}:${target[1]}/`))
+					['localhost', '127.0.0.1'].some((host) => output.includes(`http://${host}:${script[1]}/`))
 				) {
 					reloadPreview();
 					break;
@@ -116,9 +114,8 @@
 					throw new Error(
 						'Still waiting for the preview URL. Check the terminal output, then reload.'
 					);
-				result = await terminalRequest<TerminalProcessOutput>(
-					connection,
-					chatId,
+				result = await machineRequest<MachineProcessOutput>(
+					target,
 					`/execute/${encodeURIComponent(result.id)}/status?wait=1&tail=30`,
 					{ signal }
 				);

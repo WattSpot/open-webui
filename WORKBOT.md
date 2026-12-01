@@ -1,6 +1,6 @@
 # Workbot fork
 
-This branch is based on upstream `v0.13.3` (`b0e6098e940942281d9c83f3529ea117287a3a22`). Keep the fork limited to native file configuration and preview annotations; use upstream Open Terminal and native Codex sessions.
+This branch is based on upstream `v0.13.5` (`926f826eaef6179c092a936eede6c7363e425975`). Keep the fork limited to native file configuration and preview annotations; use upstream Open Terminal and native Codex sessions.
 
 `python backend/open_webui/__init__.py serve --config /path/config.json` loads explicit `startup` and registered `config` values before application imports. File-owned settings override database values and reject conflicting writes. It supports one Uvicorn worker. Secrets continue through upstream secret inputs; the file does not export environment variables. Bootstrap administrator name/email may be file-owned; the bootstrap password is a separate secret.
 
@@ -12,7 +12,7 @@ Run the focused checks with the normal frontend and slim backend dependencies in
 
 ```bash
 python -m unittest discover -s backend/tests -p 'test_*config.py'
-npx vitest run src/lib/utils/previewAnnotations.test.ts src/lib/components/chat/ChatTabs/tabs.test.ts
+npx vitest run src/lib/utils/previewAnnotations.test.ts
 npm run build
 ```
 

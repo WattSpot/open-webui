@@ -78,9 +78,6 @@
 	let message = structuredClone(history.messages[messageId]);
 	$: annotated = readAnnotationPrompt(message.content);
 	$: visiblePrompt = annotated?.prompt ?? message.content;
-	$: canBranch = ![...selectedModels, ...(message.models ?? [])].some((id) =>
-		id.startsWith('agent:')
-	);
 	$: authorId = message.user_id || message.user?.id || user?.id;
 	$: author =
 		message.user?.id === authorId

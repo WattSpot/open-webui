@@ -1,5 +1,4 @@
 import unittest
-from contextlib import asynccontextmanager
 from unittest.mock import patch
 
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -15,12 +14,7 @@ class FileConfigTest(unittest.IsolatedAsyncioTestCase):
             await connection.run_sync(Config.__table__.create)
         sessions = async_sessionmaker(self.engine, expire_on_commit=False)
 
-        @asynccontextmanager
-        async def database():
-            async with sessions() as session:
-                yield session
-
-        self.patch = patch('open_webui.models.config.get_async_db', database)
+        self.patch = patch('open_webui.internal.db.AsyncSessionLocal', sessions)
         self.patch.start()
         Config.configure(defaults={'ui.name': 'default', 'ui.other': 'default'})
         await Config.upsert({'ui.name': 'old database value', 'ui.other': 'user setting'})
@@ -32,7 +26,8 @@ class FileConfigTest(unittest.IsolatedAsyncioTestCase):
 
     def test_preview_view_round_trip(self):
         tab = PanelTab(id='preview', kind='site-preview', label='Website', terminalId='owner', path='website')
-        self.assertEqual(PanelTab.model_validate(tab.model_dump()).path, 'website')
+        restored = PanelTab.model_validate(tab.model_dump())
+        self.assertEqual((restored.machineId, restored.path), ('owner', 'website'))
 
     async def test_file_wins_on_every_read_and_survives_reconfigure(self):
         for _ in range(2):
