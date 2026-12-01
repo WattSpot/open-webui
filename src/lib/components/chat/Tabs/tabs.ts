@@ -9,6 +9,7 @@ export type TabKind =
 	| 'file'
 	| 'terminal'
 	| 'browser'
+	| 'site-preview'
 	| 'desktop'
 	| 'artifacts'
 	| 'preview'

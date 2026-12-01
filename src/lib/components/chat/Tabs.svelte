@@ -108,6 +108,12 @@
 	import { terminalIconName } from '$lib/utils/terminal';
 	import VoiceNote from './Tabs/VoiceNote.svelte';
 	import Browser from './Tabs/Browser.svelte';
+	import SitePreview from './Tabs/SitePreview.svelte';
+	import {
+		agentDirectory,
+		type Preview,
+		type PreviewSelection
+	} from '$lib/utils/previewAnnotations';
 	import Desktop from './Tabs/Desktop.svelte';
 	import XTerminal from './XTerminal.svelte';
 	import CallPanel from './MessageInput/CallPanel.svelte';
@@ -138,6 +144,11 @@
 
 	export let chatId: string | null = null;
 	export let chatLoading = false;
+	export let onAnnotate: ((
+		selection: PreviewSelection,
+		comment: string,
+		machineId: string
+	) => boolean) | null = null;
 	export let chatStreaming = false;
 	export let folderId: string | null = null;
 	export let machineContext: MachineContext | null = null;
@@ -685,6 +696,7 @@
 			file: 'page',
 			terminal: 'terminal',
 			browser: 'browser',
+			'site-preview': 'browser',
 			desktop: 'monitor',
 			artifacts: 'code',
 			preview: 'browser',
@@ -1625,7 +1637,9 @@
 	$: newTabViews = availableViews.filter(
 		(view) => view.kind !== 'files' && view.kind !== 'voice' && view.available
 	);
+	$: previews = onAnnotate ? (selectedSystemMachine?.config?.previews ?? []) : [];
 	$: canOpenNewTab =
+		previews.length > 0 ||
 		showFilesTab ||
 		supportsMachineFiles ||
 		canSelectMachine ||
@@ -2241,6 +2255,25 @@
 								updateViewTab(chatView, tab.id, { label });
 						}}
 					/>
+				{:else if tab.kind === 'site-preview'}
+					{@const preview = (
+						($machines ?? []).find((server) => server.id === tab.machineId)?.config
+							?.previews ?? []
+					).find((item: Preview) => item.id === tab.path)}
+					{#if preview && target && onAnnotate}
+						{#key `${chatId}:${tab.id}`}
+							<SitePreview
+								{preview}
+								{target}
+								directory={agentDirectory(chatHistory) ||
+									(machineContext?.machineId === tab.machineId &&
+										machineContext?.currentDirectory) ||
+									'/home/vscode/projects/wattspot'}
+								active={panelVisible && visibleTabIds.has(tab.id) && !chatLoading}
+								onAnnotate={(selection, comment) => onAnnotate?.(selection, comment, tab.machineId!) ?? false}
+							/>
+						{/key}
+					{:else}<p role="status" class="p-4 text-sm">Preview connection unavailable.</p>{/if}
 				{:else if tab.kind === 'voice' && bridge}
 					<CallPanel
 						{bridge}
@@ -2733,6 +2766,21 @@
 									<HotkeyHint name="voiceNote" className="ms-auto" />
 								</button>
 							{/if}
+							{#each previews as preview}
+								<button
+									on:click={() =>
+										openPanel(
+											{
+												id: JSON.stringify(['site-preview', $selectedMachineId, preview.id]),
+												kind: 'site-preview',
+												label: preview.label,
+												machineId: $selectedMachineId!,
+												path: preview.id
+											},
+											true
+										)}><Icon name="browser" size={14} /><span>{preview.label}</span></button
+								>
+							{/each}
 							{#if supportsBrowser || canSelectMachine}<button on:click={() => openBrowser()}
 									><Icon name="browser" size={14} /><span class="flex-1 text-start"
 										>{$i18n.t('Browser')}</span

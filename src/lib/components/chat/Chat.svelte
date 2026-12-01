@@ -134,6 +134,7 @@
 	import {
 		listMachineSkills,
 		resolveMachineTarget,
+		getCwd,
 		setCwd,
 		type FilesystemFile
 	} from '$lib/apis/machines';
@@ -169,6 +170,14 @@
 	import ChatStatus from './ChatStatus.svelte';
 	import Sparkles from '$lib/components/layout/Sidebar/icons/Sparkles.svelte';
 	import Tabs from './Tabs.svelte';
+	import {
+		agentDirectory,
+		annotationPrompt,
+		matchesPreviewRoot,
+		restoreAnnotations,
+		type PreviewAnnotation,
+		type PreviewSelection
+	} from '$lib/utils/previewAnnotations';
 	import EventConfirmDialog from '../common/ConfirmDialog.svelte';
 	import ElicitationDialog from './ElicitationDialog.svelte';
 	import DeleteConfirmDialog from '../common/ConfirmDialog.svelte';
@@ -385,6 +394,8 @@
 	let contextUsage = null;
 
 	const normalizeSelectedModels = (modelIds: string[] = []) => {
+		if ($config?.default_agent_provider && modelIds.some((id) => id.startsWith('agent:')))
+			return modelIds;
 		if (
 			isMachineAvailable($selectedMachineId) &&
 			modelIds.some(
@@ -393,6 +404,14 @@
 			)
 		)
 			return modelIds;
+		if ($config?.default_agent_provider) {
+			const saved = ($settings?.models ?? []).filter((id) =>
+				id.startsWith(
+					`agent:${encodeURIComponent($selectedMachineId ?? '')}:${$config.default_agent_provider}:`
+				)
+			);
+			return saved.length ? saved : [''];
+		}
 		const selected = resolveDefaultModelIds(
 			$models ?? [],
 			modelIds,
@@ -691,6 +710,35 @@
 	let chatFiles: any[] = [];
 	export let files: any[] = [];
 	let machineContext: MachineContext | null = null;
+	let annotations: PreviewAnnotation[] = [];
+	let submitting = false;
+	const removeAnnotation = (id: string) => {
+		if (submitting) return;
+		annotations = annotations.filter((item) => item.id !== id);
+		void saveDraft(getChatInputDraft(), getDraftChatId(), false);
+	};
+	const addAnnotation = (selection: PreviewSelection, comment: string, terminalId: string) => {
+		if (submitting || loading || annotations.length >= 20) {
+			toast.error('Wait for the current request or remove a draft comment.');
+			return false;
+		}
+		if (terminalId !== $selectedMachineId) {
+			toast.error('Select the Workbot that owns this preview.');
+			return false;
+		}
+		const directory = agentDirectory(history) ?? machineContext?.currentDirectory;
+		if (
+			(Object.keys(history.messages).length && !agentDirectory(history)) ||
+			(directory && !matchesPreviewRoot(selection.root, directory))
+		) {
+			toast.error('Preview uses a different checkout. Start a new chat for that checkout.');
+			return false;
+		}
+		machineContext = { machineId: terminalId, currentDirectory: selection.root };
+		annotations = [...annotations, { ...selection, terminalId, comment, id: uuidv4() }];
+		void saveDraft(getChatInputDraft(), getDraftChatId(), false);
+		return true;
+	};
 	const askFile = async (instruction: string, file: FilesystemFile) => {
 		if (selectedModels.includes('')) throw new Error($i18n.t('Model not selected'));
 		const attachments = [structuredClone(file)];
@@ -1037,6 +1085,12 @@
 		try {
 			const input = JSON.parse(storageChatInput);
 			prompt = input.prompt ?? '';
+			annotations = restoreAnnotations(input.annotations);
+			if (!Object.keys(history.messages).length && annotations.length)
+				machineContext = {
+					machineId: annotations[0].terminalId,
+					currentDirectory: annotations[0].root
+				};
 			messageInput?.setText(prompt);
 			files = input.files ?? [];
 			applyChatInputControls(input);
@@ -1143,6 +1197,7 @@
 		loading = true;
 
 		prompt = '';
+		annotations = [];
 		messageInput?.setText('');
 
 		files = [];
@@ -1317,6 +1372,15 @@
 	}
 
 	let lastMachineSkillSelector: string | null = null;
+
+	$: if (
+		$config?.default_agent_provider &&
+		!chatIdProp &&
+		!Object.keys(history.messages).length &&
+		!$selectedMachineId &&
+		$machines?.length === 1
+	)
+		selectedMachineId.set($machines[0].id);
 
 	let appliedFolderDefaults: FolderDetails['data'] = null;
 	let loadedAgentEnvironment: { key: string; models: Model[] } | null = null;
@@ -3154,6 +3218,7 @@
 		if ($chatId) machineContext = null;
 		cancelBrowserInteractions();
 		bridge?.end();
+		annotations = [];
 		console.log('initNewChat');
 		resetWebSearchConfirmation();
 
@@ -3513,7 +3578,9 @@
 					if (signal.aborted) return;
 					machines.set(servers);
 				}
-				const machineId = machineIdOf(chatContent);
+				const savedAgent = selectedModels[0]?.startsWith('agent:') ? selectedModels[0] : null;
+				const machineId = machineIdOf(chatContent) ??
+					($config?.default_agent_provider && savedAgent ? decodeURIComponent(savedAgent.split(':')[1]) : null);
 				const previousEnvironment = getAgentEnvironment();
 				let agentModels: Promise<void> | null = null;
 				// A machine missing from the list may only be unreachable for now.
@@ -3535,7 +3602,9 @@
 						) {
 							agentModels = refreshAgentModels(null, signal);
 						}
-					} else selectedModels = selectedModels.filter((modelId) => !modelId.startsWith('agent:'));
+					} else if (!$config?.default_agent_provider) {
+						selectedModels = selectedModels.filter((modelId) => !modelId.startsWith('agent:'));
+					}
 				}
 
 				if (signal.aborted) return;
@@ -4185,6 +4254,7 @@
 	};
 
 	const chatCompletionEventHandler = async (data, message, chatId, shared = false) => {
+		if (data.agent_cwd) message.meta = { ...message.meta, agent_cwd: data.agent_cwd };
 		const {
 			id,
 			done,
@@ -4775,13 +4845,97 @@
 		return _chatId;
 	};
 
-	const submitHandler = async (
+	const submitHandler = async (userPrompt: string, options = {}): Promise<BridgeSubmission> => {
+		if (submitting) return { status: 'deferred' };
+		const draft = { ...getChatInputDraft(), prompt: userPrompt };
+		const owner = history;
+		const originalId = getDraftChatId();
+		const activeChatId = $chatId;
+		const loadController = chatLoadController;
+		const notes = [...annotations];
+		const targetModels = [...selectedModelIds];
+		if (
+			notes.length &&
+			(generating ||
+				processing ||
+				files.some((file) => ['uploading', 'error'].includes(file.status)))
+		) {
+			toast.error('Finish the current response and uploads before sending UI comments.');
+			return { status: 'deferred' };
+		}
+		submitting = true;
+		try {
+			await saveDraft(draft, originalId, false);
+			const model = targetModels[0];
+			if (notes.length && (targetModels.length !== 1 || model?.split(':')[2] !== 'codex'))
+				throw new Error('Select one Codex model from this Workbot to send your draft.');
+			if (model?.startsWith('agent:') && (notes.length || $config?.default_agent_provider)) {
+				const terminalId = decodeURIComponent(model.split(':')[1]);
+				const connection = resolveMachineTarget(terminalId, $machines ?? [], localStorage.token, {
+					chatId: $chatId || null, modelId: model
+				});
+				if (
+					!connection ||
+					!(await getCwd(connection))
+				)
+					throw new Error(
+						'Workbot unavailable. Start it in Coder, then send again. Your draft is saved.'
+					);
+				if (!$models?.some((item) => item.id === model)) await refreshAgentModels();
+				if (!$models?.some((item) => item.id === model))
+					throw new Error(
+						'Codex model unavailable in this Workbot. Select an available Codex model. Your draft is saved.'
+					);
+				if (
+					notes.some(
+						(note) =>
+							note.terminalId !== terminalId ||
+							!matchesPreviewRoot(note.root, agentDirectory(owner) ?? machineContext?.currentDirectory)
+					)
+				)
+					throw new Error(
+						'Preview checkout differs from this chat. Start a new chat for that checkout.'
+					);
+			} else if (notes.length) throw new Error('UI comments require this Workbot’s Codex model.');
+			if (history !== owner || $chatId !== activeChatId || loading) return { status: 'rejected' };
+			const result = await submitHandlerCore(userPrompt, options, notes, targetModels);
+			if (result.status === 'submitted' || result.status === 'handled') {
+				if (originalId || chatLoadController === loadController) await clearDraft(originalId);
+				if (history === owner && !loading && chatLoadController === loadController) {
+					if (result.status === 'submitted')
+						annotations = annotations.filter((note) => !notes.some((sent) => sent.id === note.id));
+					await saveDraft(getChatInputDraft(), getDraftChatId(), false);
+				}
+			} else if (history === owner && !loading && chatLoadController === loadController) {
+				prompt = prompt || userPrompt;
+				messageInput?.setText(prompt);
+				if (!files.length) files = draft.files;
+				await saveDraft(getChatInputDraft(), getDraftChatId(), false);
+			}
+			return result.status === 'handled' ? { status: 'rejected' } : result;
+		} catch (error) {
+			toast.error(String(error));
+			if (history === owner && !loading && chatLoadController === loadController) {
+				prompt = prompt || userPrompt;
+				messageInput?.setText(prompt);
+				if (!files.length) files = draft.files;
+				await saveDraft(getChatInputDraft(), getDraftChatId(), false);
+			}
+			return { status: 'rejected' };
+		} finally {
+			submitting = false;
+		}
+	};
+
+	const submitHandlerCore = async (
 		userPrompt: string,
 		{
 			_raw = false,
 			bridge: bridgeRequest = null
-		}: { _raw?: boolean; bridge?: { userMessageId: string; modelId: string } | null } = {}
-	): Promise<BridgeSubmission> => {
+		}: { _raw?: boolean; bridge?: { userMessageId: string; modelId: string } | null },
+		notes: PreviewAnnotation[],
+		targetModels: string[]
+	): Promise<BridgeSubmission | { status: 'handled' }> => {
 		if (embedded && onBeforeNoteSubmit) {
 			try {
 				await onBeforeNoteSubmit();
@@ -4809,17 +4963,17 @@
 		if (String(userPrompt).trim() === '/compact') {
 			clearCommandInput();
 			await handleManualCompact();
-			return { status: 'rejected' };
+			return { status: 'handled' };
 		}
 		if (String(userPrompt).trim() === '/status') {
 			clearCommandInput();
 			handleStatusCommand();
-			return { status: 'rejected' };
+			return { status: 'handled' };
 		}
 		if (String(userPrompt).trim() === '/comments') {
 			clearCommandInput();
 			messageInput?.openComments();
-			return { status: 'rejected' };
+			return { status: 'handled' };
 		}
 		const chatTabCommand = String(userPrompt)
 			.trim()
@@ -4836,19 +4990,19 @@
 			clearCommandInput();
 			chatTabRequest.set({ parentChatId: $chatId, prompt: chatTabCommand[1] ?? '' });
 			showTabs.set('chat');
-			return { status: 'rejected' };
+			return { status: 'handled' };
 		}
 		if (String(userPrompt).trim() === '/fork') {
 			clearCommandInput();
 			await handleForkChat();
-			return { status: 'rejected' };
+			return { status: 'handled' };
 		}
 		const modelCommandMatch = String(userPrompt)
 			.trim()
 			.match(/^\/model(?:\s+([\s\S]+))?$/);
 		if (modelCommandMatch) {
 			handleModelCommand(modelCommandMatch[1]?.trim() ?? '');
-			return { status: 'rejected' };
+			return { status: 'handled' };
 		}
 
 		if (!canUseMachine) {
@@ -4859,7 +5013,7 @@
 			toast.warning($i18n.t('Please connect all required integrations before sending a message'));
 			return { status: 'rejected' };
 		}
-		if (userPrompt === '' && files.length === 0) {
+		if (userPrompt === '' && files.length === 0 && annotations.length === 0) {
 			toast.error($i18n.t('Please enter a prompt'));
 			return { status: 'rejected' };
 		}
@@ -4938,7 +5092,7 @@
 			messageInput?.setText('');
 			prompt = '';
 			files = [];
-			return { status: 'rejected' };
+			return { status: 'handled' };
 		}
 
 		// Check if the assistant is still generating the main response
@@ -4963,13 +5117,19 @@
 				messageInput?.setText('');
 				prompt = '';
 				files = [];
-				return { status: 'rejected' };
+				return { status: 'handled' };
 			} else {
 				// Interrupt: stop current generation and proceed
 				await stopResponse();
 				await tick();
 			}
 		}
+
+		// Preflight and uploads may yield while the user changes the selected model.
+		if (!equal(targetModels, selectedModelIds))
+			throw new Error(
+				'Model changed while preparing this message. Your draft is saved; send again.'
+			);
 
 		// Clear input and submit
 		messageInput?.setText('');
@@ -4979,7 +5139,7 @@
 		messageInput?.setText('');
 
 		return (
-			(await submitPrompt(userPrompt, _files, bridgeRequest)) ?? {
+			(await submitPrompt(annotationPrompt(userPrompt, notes), _files, bridgeRequest)) ?? {
 				status: 'rejected'
 			}
 		);
@@ -5122,6 +5282,7 @@
 		const primaryResponseMessageId = messageIdsList[0]?.message_id;
 		let submittedTaskIds: string[] = [];
 
+		if (!primaryModel || !primaryResponseMessageId) return { status: 'rejected' as const };
 		if (primaryModel && primaryResponseMessageId) {
 			const chatEventEmitter = await getChatEventEmitter(primaryModel.id, _chatId);
 
@@ -5142,6 +5303,7 @@
 						regenerationMessageId
 					}
 				);
+				if (!completion || completion.error) return { status: 'rejected' as const };
 				submittedTaskIds =
 					completion?.task_ids ?? (completion?.task_id ? [completion.task_id] : []);
 			} finally {
@@ -5937,6 +6099,7 @@
 
 	const getChatInputDraft = () => ({
 		prompt,
+		annotations,
 		files: files
 			.filter(
 				(file) =>
@@ -6600,6 +6763,8 @@
 										onParamChange={saveParam}
 										bind:files
 										bind:prompt
+										{annotations}
+										{removeAnnotation}
 										bind:autoScroll
 										bind:selectedToolIds
 										bind:selectedSkillIds
@@ -6639,8 +6804,8 @@
 										onQueueEdit={editQueuedMessage}
 										onQueueDelete={deleteQueuedMessage}
 										onChange={(data: any) => {
-											if (!loading && !$temporaryChat) {
-												saveDraft(data, getDraftChatId());
+											if (!loading && !submitting && !$temporaryChat) {
+												saveDraft({ ...data, annotations }, getDraftChatId());
 											}
 										}}
 										onWebSearchToggle={handleWebSearchToggle}
@@ -6648,8 +6813,7 @@
 											showChatVariablesModal = true;
 										}}
 										on:submit={async (e) => {
-											clearDraft(getDraftChatId());
-											if (e.detail || files.length > 0) {
+											if (e.detail || files.length > 0 || annotations.length > 0) {
 												await tick();
 
 												submitHandler(withSelectedText(e.detail));
@@ -6738,6 +6902,8 @@
 										onParamChange={saveParam}
 										bind:files
 										bind:prompt
+										{annotations}
+										{removeAnnotation}
 										bind:autoScroll
 										bind:selectedToolIds
 										bind:selectedSkillIds
@@ -6777,8 +6943,8 @@
 										onQueueEdit={editQueuedMessage}
 										onQueueDelete={deleteQueuedMessage}
 										onChange={(data: any) => {
-											if (!loading && !$temporaryChat) {
-												saveDraft(data, getDraftChatId());
+											if (!loading && !submitting && !$temporaryChat) {
+												saveDraft({ ...data, annotations }, getDraftChatId());
 											}
 										}}
 										onWebSearchToggle={handleWebSearchToggle}
@@ -6786,8 +6952,7 @@
 											showChatVariablesModal = true;
 										}}
 										on:submit={async (e) => {
-											clearDraft(getDraftChatId());
-											if (e.detail || files.length > 0) {
+											if (e.detail || files.length > 0 || annotations.length > 0) {
 												await tick();
 												submitHandler(withSelectedText(e.detail));
 											}
@@ -6826,6 +6991,8 @@
 									bind:messageInput
 									bind:files
 									bind:prompt
+									{annotations}
+									{removeAnnotation}
 									bind:autoScroll
 									bind:selectedToolIds
 									bind:selectedSkillIds
@@ -6858,13 +7025,12 @@
 										showChatVariablesModal = true;
 									}}
 									onChange={(data: any) => {
-										if (!loading && !$temporaryChat) {
-											saveDraft(data, getDraftChatId());
+										if (!loading && !submitting && !$temporaryChat) {
+											saveDraft({ ...data, annotations }, getDraftChatId());
 										}
 									}}
 									on:submit={async (e) => {
-										clearDraft(getDraftChatId());
-										if (e.detail || files.length > 0) {
+										if (e.detail || files.length > 0 || annotations.length > 0) {
 											await tick();
 											submitHandler(withSelectedText(e.detail));
 										}
@@ -6883,6 +7049,7 @@
 					{getEmbeddedDraft}
 					chatLoading={loading}
 					chatStreaming={streaming}
+					onAnnotate={addAnnotation}
 					bind:fullWidth={fullWidthTabs}
 					bind:mainChatActive
 					bind:mainChatStyle
