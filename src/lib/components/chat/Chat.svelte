@@ -98,6 +98,7 @@
 		getCodeBlockContents,
 		displayFileHandler,
 		getUsageTokenCount,
+		decodeString,
 		isRasterImageContentType
 	} from '$lib/utils';
 	import { AudioQueue } from '$lib/utils/audio';
@@ -255,6 +256,7 @@
 		temporary: boolean;
 		prompt: string;
 		files: any[];
+		annotations?: PreviewAnnotation[];
 	} | null = null;
 	export let initialPrompt = '';
 	export let parentChatId = '';
@@ -1201,7 +1203,10 @@
 		messageInput?.setText('');
 
 		files = [];
-		if (embeddedDraft) ({ prompt, files } = embeddedDraft);
+		if (embeddedDraft) {
+			({ prompt, files } = embeddedDraft);
+			annotations = embeddedDraft.annotations ?? [];
+		}
 		selectedToolIds = [];
 		selectedSkillIds = [];
 		selectedFilterIds = [];
@@ -1275,6 +1280,7 @@
 		await tick();
 		if (embeddedDraft) {
 			({ prompt, files } = embeddedDraft);
+			annotations = embeddedDraft.annotations ?? [];
 			messageInput?.setText(prompt);
 		}
 		if (!$mobile) messageInput?.focus({ preventScroll: true });
@@ -3579,8 +3585,11 @@
 					machines.set(servers);
 				}
 				const savedAgent = selectedModels[0]?.startsWith('agent:') ? selectedModels[0] : null;
-				const machineId = machineIdOf(chatContent) ??
-					($config?.default_agent_provider && savedAgent ? decodeURIComponent(savedAgent.split(':')[1]) : null);
+				const machineId =
+					machineIdOf(chatContent) ??
+					($config?.default_agent_provider && savedAgent
+						? decodeString(savedAgent.split(':')[1])
+						: null);
 				const previousEnvironment = getAgentEnvironment();
 				let agentModels: Promise<void> | null = null;
 				// A machine missing from the list may only be unreachable for now.
@@ -3998,7 +4007,7 @@
 	};
 
 	// Takes back a message whose chat could not be set up; it returns to the input after any draft.
-	const unsendMessage = async (id: string) => {
+	const unsendMessage = async (id: string, inputContent: string) => {
 		const message = history.messages[id];
 		const parent = history.messages[message?.parentId];
 		if (parent) parent.childrenIds = parent.childrenIds.filter((childId: string) => childId !== id);
@@ -4008,7 +4017,7 @@
 		files = [...files, ...(message.files ?? [])];
 		// An emptied chat shows the placeholder's input again.
 		await tick();
-		await draftPrompt(message.content);
+		await draftPrompt(inputContent);
 	};
 
 	const chatCompletedHandler = async (_chatId, modelId, responseMessageId, messages) => {
@@ -4397,11 +4406,17 @@
 	const submitPrompt = async (
 		inputContent: string,
 		inputFiles: any[],
-		bridgeRequest: { userMessageId: string; modelId: string } | null = null
+		{
+			bridgeRequest = null,
+			notes = []
+		}: {
+			bridgeRequest?: { userMessageId: string; modelId: string } | null;
+			notes?: PreviewAnnotation[];
+		} = {}
 	) => {
 		if (selectedModels.includes('')) throw new Error($i18n.t('Model not selected'));
 		if ($selectedFolder && !$chatId && !bridgeRequest) {
-			if (tabs?.openFeatureTab('chat', false, inputContent, inputFiles)) {
+			if (tabs?.openFeatureTab('chat', false, inputContent, inputFiles, notes)) {
 				atSelectedModel = undefined;
 				return { status: 'submitted' as const };
 			}
@@ -4440,7 +4455,7 @@
 			role: 'user',
 			user: { id: $user?.id, name: $user?.name },
 			user_id: $user?.id,
-			content: inputContent,
+			content: annotationPrompt(inputContent, notes),
 			files: _files.length > 0 ? _files : undefined,
 			timestamp: Math.floor(Date.now() / 1000), // Unix epoch
 			models: selectedModels,
@@ -4481,7 +4496,8 @@
 			processing = '';
 		}
 		if (_chatId === null) {
-			if (!existingUserMessage && history === currentHistory) await unsendMessage(userMessageId);
+			if (!existingUserMessage && history === currentHistory)
+				await unsendMessage(userMessageId, inputContent);
 			return { status: 'rejected' as const };
 		}
 
@@ -4854,51 +4870,29 @@
 		const loadController = chatLoadController;
 		const notes = [...annotations];
 		const targetModels = [...selectedModelIds];
-		if (
-			notes.length &&
-			(generating ||
-				processing ||
-				files.some((file) => ['uploading', 'error'].includes(file.status)))
-		) {
-			toast.error('Finish the current response and uploads before sending UI comments.');
-			return { status: 'deferred' };
-		}
+		const draftPromptAtSubmit = prompt;
+		const draftFilesAtSubmit = files;
+		const isCurrent = () =>
+			history === owner &&
+			$chatId === activeChatId &&
+			chatLoadController === loadController &&
+			!loading;
+		const draftWasEdited = () => prompt !== draftPromptAtSubmit || files !== draftFilesAtSubmit;
 		submitting = true;
 		try {
 			await saveDraft(draft, originalId, false);
-			const model = targetModels[0];
-			if (notes.length && (targetModels.length !== 1 || model?.split(':')[2] !== 'codex'))
-				throw new Error('Select one Codex model from this Workbot to send your draft.');
-			if (model?.startsWith('agent:') && (notes.length || $config?.default_agent_provider)) {
-				const terminalId = decodeURIComponent(model.split(':')[1]);
-				const connection = resolveMachineTarget(terminalId, $machines ?? [], localStorage.token, {
-					chatId: $chatId || null, modelId: model
-				});
-				if (
-					!connection ||
-					!(await getCwd(connection))
-				)
-					throw new Error(
-						'Workbot unavailable. Start it in Coder, then send again. Your draft is saved.'
-					);
-				if (!$models?.some((item) => item.id === model)) await refreshAgentModels();
-				if (!$models?.some((item) => item.id === model))
-					throw new Error(
-						'Codex model unavailable in this Workbot. Select an available Codex model. Your draft is saved.'
-					);
-				if (
-					notes.some(
-						(note) =>
-							note.terminalId !== terminalId ||
-							!matchesPreviewRoot(note.root, agentDirectory(owner) ?? machineContext?.currentDirectory)
-					)
-				)
-					throw new Error(
-						'Preview checkout differs from this chat. Start a new chat for that checkout.'
-					);
-			} else if (notes.length) throw new Error('UI comments require this Workbot’s Codex model.');
-			if (history !== owner || $chatId !== activeChatId || loading) return { status: 'rejected' };
-			const result = await submitHandlerCore(userPrompt, options, notes, targetModels);
+			if (!isCurrent()) return { status: 'rejected' };
+			const result = await submitHandlerCore(userPrompt, options, notes, targetModels, {
+				isCurrent,
+				draftWasEdited
+			});
+			if (result.status === 'edited') {
+				if (isCurrent()) {
+					await saveDraft(getChatInputDraft(), originalId, false);
+					toast.message('Draft changed while preparing to send. Send again when ready.');
+				}
+				return { status: 'deferred' };
+			}
 			if (result.status === 'submitted' || result.status === 'handled') {
 				if (originalId || chatLoadController === loadController) await clearDraft(originalId);
 				if (history === owner && !loading && chatLoadController === loadController) {
@@ -4934,8 +4928,9 @@
 			bridge: bridgeRequest = null
 		}: { _raw?: boolean; bridge?: { userMessageId: string; modelId: string } | null },
 		notes: PreviewAnnotation[],
-		targetModels: string[]
-	): Promise<BridgeSubmission | { status: 'handled' }> => {
+		targetModels: string[],
+		{ isCurrent, draftWasEdited }: { isCurrent: () => boolean; draftWasEdited: () => boolean }
+	): Promise<BridgeSubmission | { status: 'handled' } | { status: 'edited' }> => {
 		if (embedded && onBeforeNoteSubmit) {
 			try {
 				await onBeforeNoteSubmit();
@@ -4944,6 +4939,7 @@
 				return { status: 'rejected' };
 			}
 		}
+		if (!isCurrent()) return { status: 'rejected' };
 		if (processing === 'uploading') return { status: 'deferred' };
 		if ($models === null) return { status: 'deferred' };
 		emitTyping(false);
@@ -5004,6 +5000,51 @@
 			handleModelCommand(modelCommandMatch[1]?.trim() ?? '');
 			return { status: 'handled' };
 		}
+
+		if (
+			notes.length &&
+			(generating ||
+				processing ||
+				files.some((file) => ['uploading', 'error'].includes(file.status)))
+		) {
+			toast.error('Finish the current response and uploads before sending UI comments.');
+			return { status: 'deferred' };
+		}
+		const model = targetModels[0];
+		if (notes.length && (targetModels.length !== 1 || model?.split(':')[2] !== 'codex'))
+			throw new Error('Select one Codex model from this Workbot to send your draft.');
+		if (model?.startsWith('agent:') && (notes.length || $config?.default_agent_provider)) {
+			const terminalId = decodeString(model.split(':')[1]);
+			const connection = resolveMachineTarget(terminalId, $machines ?? [], localStorage.token, {
+				chatId: $chatId || null,
+				modelId: model
+			});
+			const cwd = connection && (await getCwd(connection));
+			if (!isCurrent()) return { status: 'rejected' };
+			if (draftWasEdited()) return { status: 'edited' };
+			if (!cwd)
+				throw new Error(
+					'Workbot unavailable. Start it in Coder, then send again. Your draft is saved.'
+				);
+			if (!$models?.some((item) => item.id === model)) await refreshAgentModels();
+			if (!isCurrent()) return { status: 'rejected' };
+			if (draftWasEdited()) return { status: 'edited' };
+			if (!$models?.some((item) => item.id === model))
+				throw new Error(
+					'Codex model unavailable in this Workbot. Select an available Codex model. Your draft is saved.'
+				);
+			if (notes.length) {
+				const directory = agentDirectory(history) ?? machineContext?.currentDirectory;
+				if (
+					notes.some(
+						(note) => note.terminalId !== terminalId || !matchesPreviewRoot(note.root, directory)
+					)
+				)
+					throw new Error(
+						'Preview checkout differs from this chat. Start a new chat for that checkout.'
+					);
+			}
+		} else if (notes.length) throw new Error('UI comments require this Workbot’s Codex model.');
 
 		if (!canUseMachine) {
 			toast.error($i18n.t('This machine is offline or not shared with you'));
@@ -5139,7 +5180,7 @@
 		messageInput?.setText('');
 
 		return (
-			(await submitPrompt(annotationPrompt(userPrompt, notes), _files, bridgeRequest)) ?? {
+			(await submitPrompt(userPrompt, _files, { bridgeRequest, notes })) ?? {
 				status: 'rejected'
 			}
 		);
@@ -6069,7 +6110,11 @@
 		return folderId ? `chat-input-folder-${folderId}` : 'chat-input';
 	};
 
-	const getEmbeddedDraft = (text?: string, inputFiles: any[] = []) =>
+	const getEmbeddedDraft = (
+		text?: string,
+		inputFiles: any[] = [],
+		notes: PreviewAnnotation[] = []
+	) =>
 		structuredClone({
 			selectedModels: atSelectedModel ? [atSelectedModel.id] : selectedModels,
 			params,
@@ -6082,6 +6127,7 @@
 			controls: getChatInputControls(),
 			prompt: text ?? '',
 			files: inputFiles,
+			annotations: notes,
 			submit: text !== undefined
 		});
 

@@ -112,6 +112,7 @@
 	import {
 		agentDirectory,
 		type Preview,
+		type PreviewAnnotation,
 		type PreviewSelection
 	} from '$lib/utils/previewAnnotations';
 	import Desktop from './Tabs/Desktop.svelte';
@@ -212,7 +213,8 @@
 	$: panelChatId = mainTabFolder && $user ? folderSessionId(mainTabFolder.id, $user.id) : chatId;
 	export let getEmbeddedDraft: (
 		text?: string,
-		files?: any[]
+		files?: any[],
+		notes?: PreviewAnnotation[]
 	) => NonNullable<ComponentProps<Chat>['embeddedDraft']>;
 	$: if (
 		viewReady &&
@@ -1015,7 +1017,8 @@
 		kind: 'artifacts' | 'preview' | 'voice' | 'comments' | 'chat',
 		inSplit = false,
 		text?: string,
-		files?: any[]
+		files?: any[],
+		notes?: PreviewAnnotation[]
 	) => {
 		if (!availableViews.some((view) => view.kind === kind && view.available)) return;
 		if (kind === 'artifacts') return openArtifacts(undefined, mainChatTabId, inSplit);
@@ -1025,7 +1028,7 @@
 			if (!viewReady || !viewEntry) return false;
 			const id = uuidv4();
 			if (mainTabFolder?.canEdit) {
-				viewEntry.transient[`chat:${id}`] = { embeddedDraft: getEmbeddedDraft(text, files) };
+				viewEntry.transient[`chat:${id}`] = { embeddedDraft: getEmbeddedDraft(text, files, notes) };
 			}
 			let chatNumber = 1;
 			while (tabs.tabs.some((tab) => tab.kind === 'chat' && tab.chatNumber === chatNumber))
