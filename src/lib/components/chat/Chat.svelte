@@ -98,6 +98,7 @@
 		getCodeBlockContents,
 		displayFileHandler,
 		getUsageTokenCount,
+		decodeString,
 		isRasterImageContentType
 	} from '$lib/utils';
 	import { AudioQueue } from '$lib/utils/audio';
@@ -134,6 +135,7 @@
 	import {
 		listMachineSkills,
 		resolveMachineTarget,
+		getCwd,
 		setCwd,
 		type FilesystemFile
 	} from '$lib/apis/machines';
@@ -169,6 +171,14 @@
 	import ChatStatus from './ChatStatus.svelte';
 	import Sparkles from '$lib/components/layout/Sidebar/icons/Sparkles.svelte';
 	import Tabs from './Tabs.svelte';
+	import {
+		agentDirectory,
+		annotationPrompt,
+		matchesPreviewRoot,
+		restoreAnnotations,
+		type PreviewAnnotation,
+		type PreviewSelection
+	} from '$lib/utils/previewAnnotations';
 	import EventConfirmDialog from '../common/ConfirmDialog.svelte';
 	import ElicitationDialog from './ElicitationDialog.svelte';
 	import DeleteConfirmDialog from '../common/ConfirmDialog.svelte';
@@ -246,6 +256,7 @@
 		temporary: boolean;
 		prompt: string;
 		files: any[];
+		annotations?: PreviewAnnotation[];
 	} | null = null;
 	export let initialPrompt = '';
 	export let parentChatId = '';
@@ -385,6 +396,8 @@
 	let contextUsage = null;
 
 	const normalizeSelectedModels = (modelIds: string[] = []) => {
+		if ($config?.default_agent_provider && modelIds.some((id) => id.startsWith('agent:')))
+			return modelIds;
 		if (
 			isMachineAvailable($selectedMachineId) &&
 			modelIds.some(
@@ -393,6 +406,14 @@
 			)
 		)
 			return modelIds;
+		if ($config?.default_agent_provider) {
+			const saved = ($settings?.models ?? []).filter((id) =>
+				id.startsWith(
+					`agent:${encodeURIComponent($selectedMachineId ?? '')}:${$config.default_agent_provider}:`
+				)
+			);
+			return saved.length ? saved : [''];
+		}
 		const selected = resolveDefaultModelIds(
 			$models ?? [],
 			modelIds,
@@ -691,6 +712,35 @@
 	let chatFiles: any[] = [];
 	export let files: any[] = [];
 	let machineContext: MachineContext | null = null;
+	let annotations: PreviewAnnotation[] = [];
+	let submitting = false;
+	const removeAnnotation = (id: string) => {
+		if (submitting) return;
+		annotations = annotations.filter((item) => item.id !== id);
+		void saveDraft(getChatInputDraft(), getDraftChatId(), false);
+	};
+	const addAnnotation = (selection: PreviewSelection, comment: string, terminalId: string) => {
+		if (submitting || loading || annotations.length >= 20) {
+			toast.error('Wait for the current request or remove a draft comment.');
+			return false;
+		}
+		if (terminalId !== $selectedMachineId) {
+			toast.error('Select the Workbot that owns this preview.');
+			return false;
+		}
+		const directory = agentDirectory(history) ?? machineContext?.currentDirectory;
+		if (
+			(Object.keys(history.messages).length && !agentDirectory(history)) ||
+			(directory && !matchesPreviewRoot(selection.root, directory))
+		) {
+			toast.error('Preview uses a different checkout. Start a new chat for that checkout.');
+			return false;
+		}
+		machineContext = { machineId: terminalId, currentDirectory: selection.root };
+		annotations = [...annotations, { ...selection, terminalId, comment, id: uuidv4() }];
+		void saveDraft(getChatInputDraft(), getDraftChatId(), false);
+		return true;
+	};
 	const askFile = async (instruction: string, file: FilesystemFile) => {
 		if (selectedModels.includes('')) throw new Error($i18n.t('Model not selected'));
 		const attachments = [structuredClone(file)];
@@ -1037,6 +1087,12 @@
 		try {
 			const input = JSON.parse(storageChatInput);
 			prompt = input.prompt ?? '';
+			annotations = restoreAnnotations(input.annotations);
+			if (!Object.keys(history.messages).length && annotations.length)
+				machineContext = {
+					machineId: annotations[0].terminalId,
+					currentDirectory: annotations[0].root
+				};
 			messageInput?.setText(prompt);
 			files = input.files ?? [];
 			applyChatInputControls(input);
@@ -1143,10 +1199,14 @@
 		loading = true;
 
 		prompt = '';
+		annotations = [];
 		messageInput?.setText('');
 
 		files = [];
-		if (embeddedDraft) ({ prompt, files } = embeddedDraft);
+		if (embeddedDraft) {
+			({ prompt, files } = embeddedDraft);
+			annotations = embeddedDraft.annotations ?? [];
+		}
 		selectedToolIds = [];
 		selectedSkillIds = [];
 		selectedFilterIds = [];
@@ -1220,6 +1280,7 @@
 		await tick();
 		if (embeddedDraft) {
 			({ prompt, files } = embeddedDraft);
+			annotations = embeddedDraft.annotations ?? [];
 			messageInput?.setText(prompt);
 		}
 		if (!$mobile) messageInput?.focus({ preventScroll: true });
@@ -1317,6 +1378,15 @@
 	}
 
 	let lastMachineSkillSelector: string | null = null;
+
+	$: if (
+		$config?.default_agent_provider &&
+		!chatIdProp &&
+		!Object.keys(history.messages).length &&
+		!$selectedMachineId &&
+		$machines?.length === 1
+	)
+		selectedMachineId.set($machines[0].id);
 
 	let appliedFolderDefaults: FolderDetails['data'] = null;
 	let loadedAgentEnvironment: { key: string; models: Model[] } | null = null;
@@ -3154,6 +3224,7 @@
 		if ($chatId) machineContext = null;
 		cancelBrowserInteractions();
 		bridge?.end();
+		annotations = [];
 		console.log('initNewChat');
 		resetWebSearchConfirmation();
 
@@ -3513,7 +3584,12 @@
 					if (signal.aborted) return;
 					machines.set(servers);
 				}
-				const machineId = machineIdOf(chatContent);
+				const savedAgent = selectedModels[0]?.startsWith('agent:') ? selectedModels[0] : null;
+				const machineId =
+					machineIdOf(chatContent) ??
+					($config?.default_agent_provider && savedAgent
+						? decodeString(savedAgent.split(':')[1])
+						: null);
 				const previousEnvironment = getAgentEnvironment();
 				let agentModels: Promise<void> | null = null;
 				// A machine missing from the list may only be unreachable for now.
@@ -3535,7 +3611,9 @@
 						) {
 							agentModels = refreshAgentModels(null, signal);
 						}
-					} else selectedModels = selectedModels.filter((modelId) => !modelId.startsWith('agent:'));
+					} else if (!$config?.default_agent_provider) {
+						selectedModels = selectedModels.filter((modelId) => !modelId.startsWith('agent:'));
+					}
 				}
 
 				if (signal.aborted) return;
@@ -3929,7 +4007,7 @@
 	};
 
 	// Takes back a message whose chat could not be set up; it returns to the input after any draft.
-	const unsendMessage = async (id: string) => {
+	const unsendMessage = async (id: string, inputContent: string) => {
 		const message = history.messages[id];
 		const parent = history.messages[message?.parentId];
 		if (parent) parent.childrenIds = parent.childrenIds.filter((childId: string) => childId !== id);
@@ -3939,7 +4017,7 @@
 		files = [...files, ...(message.files ?? [])];
 		// An emptied chat shows the placeholder's input again.
 		await tick();
-		await draftPrompt(message.content);
+		await draftPrompt(inputContent);
 	};
 
 	const chatCompletedHandler = async (_chatId, modelId, responseMessageId, messages) => {
@@ -4185,6 +4263,7 @@
 	};
 
 	const chatCompletionEventHandler = async (data, message, chatId, shared = false) => {
+		if (data.agent_cwd) message.meta = { ...message.meta, agent_cwd: data.agent_cwd };
 		const {
 			id,
 			done,
@@ -4327,11 +4406,17 @@
 	const submitPrompt = async (
 		inputContent: string,
 		inputFiles: any[],
-		bridgeRequest: { userMessageId: string; modelId: string } | null = null
+		{
+			bridgeRequest = null,
+			notes = []
+		}: {
+			bridgeRequest?: { userMessageId: string; modelId: string } | null;
+			notes?: PreviewAnnotation[];
+		} = {}
 	) => {
 		if (selectedModels.includes('')) throw new Error($i18n.t('Model not selected'));
 		if ($selectedFolder && !$chatId && !bridgeRequest) {
-			if (tabs?.openFeatureTab('chat', false, inputContent, inputFiles)) {
+			if (tabs?.openFeatureTab('chat', false, inputContent, inputFiles, notes)) {
 				atSelectedModel = undefined;
 				return { status: 'submitted' as const };
 			}
@@ -4370,7 +4455,7 @@
 			role: 'user',
 			user: { id: $user?.id, name: $user?.name },
 			user_id: $user?.id,
-			content: inputContent,
+			content: annotationPrompt(inputContent, notes),
 			files: _files.length > 0 ? _files : undefined,
 			timestamp: Math.floor(Date.now() / 1000), // Unix epoch
 			models: selectedModels,
@@ -4411,7 +4496,8 @@
 			processing = '';
 		}
 		if (_chatId === null) {
-			if (!existingUserMessage && history === currentHistory) await unsendMessage(userMessageId);
+			if (!existingUserMessage && history === currentHistory)
+				await unsendMessage(userMessageId, inputContent);
 			return { status: 'rejected' as const };
 		}
 
@@ -4775,13 +4861,76 @@
 		return _chatId;
 	};
 
-	const submitHandler = async (
+	const submitHandler = async (userPrompt: string, options = {}): Promise<BridgeSubmission> => {
+		if (submitting) return { status: 'deferred' };
+		const draft = { ...getChatInputDraft(), prompt: userPrompt };
+		const owner = history;
+		const originalId = getDraftChatId();
+		const activeChatId = $chatId;
+		const loadController = chatLoadController;
+		const notes = [...annotations];
+		const targetModels = [...selectedModelIds];
+		const draftPromptAtSubmit = prompt;
+		const draftFilesAtSubmit = files;
+		const isCurrent = () =>
+			history === owner &&
+			$chatId === activeChatId &&
+			chatLoadController === loadController &&
+			!loading;
+		const draftWasEdited = () => prompt !== draftPromptAtSubmit || files !== draftFilesAtSubmit;
+		submitting = true;
+		try {
+			await saveDraft(draft, originalId, false);
+			if (!isCurrent()) return { status: 'rejected' };
+			const result = await submitHandlerCore(userPrompt, options, notes, targetModels, {
+				isCurrent,
+				draftWasEdited
+			});
+			if (result.status === 'edited') {
+				if (isCurrent()) {
+					await saveDraft(getChatInputDraft(), originalId, false);
+					toast.message('Draft changed while preparing to send. Send again when ready.');
+				}
+				return { status: 'deferred' };
+			}
+			if (result.status === 'submitted' || result.status === 'handled') {
+				if (originalId || chatLoadController === loadController) await clearDraft(originalId);
+				if (history === owner && !loading && chatLoadController === loadController) {
+					if (result.status === 'submitted')
+						annotations = annotations.filter((note) => !notes.some((sent) => sent.id === note.id));
+					await saveDraft(getChatInputDraft(), getDraftChatId(), false);
+				}
+			} else if (history === owner && !loading && chatLoadController === loadController) {
+				prompt = prompt || userPrompt;
+				messageInput?.setText(prompt);
+				if (!files.length) files = draft.files;
+				await saveDraft(getChatInputDraft(), getDraftChatId(), false);
+			}
+			return result.status === 'handled' ? { status: 'rejected' } : result;
+		} catch (error) {
+			toast.error(String(error));
+			if (history === owner && !loading && chatLoadController === loadController) {
+				prompt = prompt || userPrompt;
+				messageInput?.setText(prompt);
+				if (!files.length) files = draft.files;
+				await saveDraft(getChatInputDraft(), getDraftChatId(), false);
+			}
+			return { status: 'rejected' };
+		} finally {
+			submitting = false;
+		}
+	};
+
+	const submitHandlerCore = async (
 		userPrompt: string,
 		{
 			_raw = false,
 			bridge: bridgeRequest = null
-		}: { _raw?: boolean; bridge?: { userMessageId: string; modelId: string } | null } = {}
-	): Promise<BridgeSubmission> => {
+		}: { _raw?: boolean; bridge?: { userMessageId: string; modelId: string } | null },
+		notes: PreviewAnnotation[],
+		targetModels: string[],
+		{ isCurrent, draftWasEdited }: { isCurrent: () => boolean; draftWasEdited: () => boolean }
+	): Promise<BridgeSubmission | { status: 'handled' } | { status: 'edited' }> => {
 		if (embedded && onBeforeNoteSubmit) {
 			try {
 				await onBeforeNoteSubmit();
@@ -4790,6 +4939,7 @@
 				return { status: 'rejected' };
 			}
 		}
+		if (!isCurrent()) return { status: 'rejected' };
 		if (processing === 'uploading') return { status: 'deferred' };
 		if ($models === null) return { status: 'deferred' };
 		emitTyping(false);
@@ -4809,17 +4959,17 @@
 		if (String(userPrompt).trim() === '/compact') {
 			clearCommandInput();
 			await handleManualCompact();
-			return { status: 'rejected' };
+			return { status: 'handled' };
 		}
 		if (String(userPrompt).trim() === '/status') {
 			clearCommandInput();
 			handleStatusCommand();
-			return { status: 'rejected' };
+			return { status: 'handled' };
 		}
 		if (String(userPrompt).trim() === '/comments') {
 			clearCommandInput();
 			messageInput?.openComments();
-			return { status: 'rejected' };
+			return { status: 'handled' };
 		}
 		const chatTabCommand = String(userPrompt)
 			.trim()
@@ -4836,20 +4986,65 @@
 			clearCommandInput();
 			chatTabRequest.set({ parentChatId: $chatId, prompt: chatTabCommand[1] ?? '' });
 			showTabs.set('chat');
-			return { status: 'rejected' };
+			return { status: 'handled' };
 		}
 		if (String(userPrompt).trim() === '/fork') {
 			clearCommandInput();
 			await handleForkChat();
-			return { status: 'rejected' };
+			return { status: 'handled' };
 		}
 		const modelCommandMatch = String(userPrompt)
 			.trim()
 			.match(/^\/model(?:\s+([\s\S]+))?$/);
 		if (modelCommandMatch) {
 			handleModelCommand(modelCommandMatch[1]?.trim() ?? '');
-			return { status: 'rejected' };
+			return { status: 'handled' };
 		}
+
+		if (
+			notes.length &&
+			(generating ||
+				processing ||
+				files.some((file) => ['uploading', 'error'].includes(file.status)))
+		) {
+			toast.error('Finish the current response and uploads before sending UI comments.');
+			return { status: 'deferred' };
+		}
+		const model = targetModels[0];
+		if (notes.length && (targetModels.length !== 1 || model?.split(':')[2] !== 'codex'))
+			throw new Error('Select one Codex model from this Workbot to send your draft.');
+		if (model?.startsWith('agent:') && (notes.length || $config?.default_agent_provider)) {
+			const terminalId = decodeString(model.split(':')[1]);
+			const connection = resolveMachineTarget(terminalId, $machines ?? [], localStorage.token, {
+				chatId: $chatId || null,
+				modelId: model
+			});
+			const cwd = connection && (await getCwd(connection));
+			if (!isCurrent()) return { status: 'rejected' };
+			if (draftWasEdited()) return { status: 'edited' };
+			if (!cwd)
+				throw new Error(
+					'Workbot unavailable. Start it in Coder, then send again. Your draft is saved.'
+				);
+			if (!$models?.some((item) => item.id === model)) await refreshAgentModels();
+			if (!isCurrent()) return { status: 'rejected' };
+			if (draftWasEdited()) return { status: 'edited' };
+			if (!$models?.some((item) => item.id === model))
+				throw new Error(
+					'Codex model unavailable in this Workbot. Select an available Codex model. Your draft is saved.'
+				);
+			if (notes.length) {
+				const directory = agentDirectory(history) ?? machineContext?.currentDirectory;
+				if (
+					notes.some(
+						(note) => note.terminalId !== terminalId || !matchesPreviewRoot(note.root, directory)
+					)
+				)
+					throw new Error(
+						'Preview checkout differs from this chat. Start a new chat for that checkout.'
+					);
+			}
+		} else if (notes.length) throw new Error('UI comments require this Workbot’s Codex model.');
 
 		if (!canUseMachine) {
 			toast.error($i18n.t('This machine is offline or not shared with you'));
@@ -4859,7 +5054,7 @@
 			toast.warning($i18n.t('Please connect all required integrations before sending a message'));
 			return { status: 'rejected' };
 		}
-		if (userPrompt === '' && files.length === 0) {
+		if (userPrompt === '' && files.length === 0 && annotations.length === 0) {
 			toast.error($i18n.t('Please enter a prompt'));
 			return { status: 'rejected' };
 		}
@@ -4938,7 +5133,7 @@
 			messageInput?.setText('');
 			prompt = '';
 			files = [];
-			return { status: 'rejected' };
+			return { status: 'handled' };
 		}
 
 		// Check if the assistant is still generating the main response
@@ -4963,13 +5158,19 @@
 				messageInput?.setText('');
 				prompt = '';
 				files = [];
-				return { status: 'rejected' };
+				return { status: 'handled' };
 			} else {
 				// Interrupt: stop current generation and proceed
 				await stopResponse();
 				await tick();
 			}
 		}
+
+		// Preflight and uploads may yield while the user changes the selected model.
+		if (!equal(targetModels, selectedModelIds))
+			throw new Error(
+				'Model changed while preparing this message. Your draft is saved; send again.'
+			);
 
 		// Clear input and submit
 		messageInput?.setText('');
@@ -4979,7 +5180,7 @@
 		messageInput?.setText('');
 
 		return (
-			(await submitPrompt(userPrompt, _files, bridgeRequest)) ?? {
+			(await submitPrompt(userPrompt, _files, { bridgeRequest, notes })) ?? {
 				status: 'rejected'
 			}
 		);
@@ -5122,6 +5323,7 @@
 		const primaryResponseMessageId = messageIdsList[0]?.message_id;
 		let submittedTaskIds: string[] = [];
 
+		if (!primaryModel || !primaryResponseMessageId) return { status: 'rejected' as const };
 		if (primaryModel && primaryResponseMessageId) {
 			const chatEventEmitter = await getChatEventEmitter(primaryModel.id, _chatId);
 
@@ -5142,6 +5344,7 @@
 						regenerationMessageId
 					}
 				);
+				if (!completion || completion.error) return { status: 'rejected' as const };
 				submittedTaskIds =
 					completion?.task_ids ?? (completion?.task_id ? [completion.task_id] : []);
 			} finally {
@@ -5907,7 +6110,11 @@
 		return folderId ? `chat-input-folder-${folderId}` : 'chat-input';
 	};
 
-	const getEmbeddedDraft = (text?: string, inputFiles: any[] = []) =>
+	const getEmbeddedDraft = (
+		text?: string,
+		inputFiles: any[] = [],
+		notes: PreviewAnnotation[] = []
+	) =>
 		structuredClone({
 			selectedModels: atSelectedModel ? [atSelectedModel.id] : selectedModels,
 			params,
@@ -5920,6 +6127,7 @@
 			controls: getChatInputControls(),
 			prompt: text ?? '',
 			files: inputFiles,
+			annotations: notes,
 			submit: text !== undefined
 		});
 
@@ -5937,6 +6145,7 @@
 
 	const getChatInputDraft = () => ({
 		prompt,
+		annotations,
 		files: files
 			.filter(
 				(file) =>
@@ -6600,6 +6809,8 @@
 										onParamChange={saveParam}
 										bind:files
 										bind:prompt
+										{annotations}
+										{removeAnnotation}
 										bind:autoScroll
 										bind:selectedToolIds
 										bind:selectedSkillIds
@@ -6639,8 +6850,8 @@
 										onQueueEdit={editQueuedMessage}
 										onQueueDelete={deleteQueuedMessage}
 										onChange={(data: any) => {
-											if (!loading && !$temporaryChat) {
-												saveDraft(data, getDraftChatId());
+											if (!loading && !submitting && !$temporaryChat) {
+												saveDraft({ ...data, annotations }, getDraftChatId());
 											}
 										}}
 										onWebSearchToggle={handleWebSearchToggle}
@@ -6648,8 +6859,7 @@
 											showChatVariablesModal = true;
 										}}
 										on:submit={async (e) => {
-											clearDraft(getDraftChatId());
-											if (e.detail || files.length > 0) {
+											if (e.detail || files.length > 0 || annotations.length > 0) {
 												await tick();
 
 												submitHandler(withSelectedText(e.detail));
@@ -6738,6 +6948,8 @@
 										onParamChange={saveParam}
 										bind:files
 										bind:prompt
+										{annotations}
+										{removeAnnotation}
 										bind:autoScroll
 										bind:selectedToolIds
 										bind:selectedSkillIds
@@ -6777,8 +6989,8 @@
 										onQueueEdit={editQueuedMessage}
 										onQueueDelete={deleteQueuedMessage}
 										onChange={(data: any) => {
-											if (!loading && !$temporaryChat) {
-												saveDraft(data, getDraftChatId());
+											if (!loading && !submitting && !$temporaryChat) {
+												saveDraft({ ...data, annotations }, getDraftChatId());
 											}
 										}}
 										onWebSearchToggle={handleWebSearchToggle}
@@ -6786,8 +6998,7 @@
 											showChatVariablesModal = true;
 										}}
 										on:submit={async (e) => {
-											clearDraft(getDraftChatId());
-											if (e.detail || files.length > 0) {
+											if (e.detail || files.length > 0 || annotations.length > 0) {
 												await tick();
 												submitHandler(withSelectedText(e.detail));
 											}
@@ -6826,6 +7037,8 @@
 									bind:messageInput
 									bind:files
 									bind:prompt
+									{annotations}
+									{removeAnnotation}
 									bind:autoScroll
 									bind:selectedToolIds
 									bind:selectedSkillIds
@@ -6858,13 +7071,12 @@
 										showChatVariablesModal = true;
 									}}
 									onChange={(data: any) => {
-										if (!loading && !$temporaryChat) {
-											saveDraft(data, getDraftChatId());
+										if (!loading && !submitting && !$temporaryChat) {
+											saveDraft({ ...data, annotations }, getDraftChatId());
 										}
 									}}
 									on:submit={async (e) => {
-										clearDraft(getDraftChatId());
-										if (e.detail || files.length > 0) {
+										if (e.detail || files.length > 0 || annotations.length > 0) {
 											await tick();
 											submitHandler(withSelectedText(e.detail));
 										}
@@ -6883,6 +7095,7 @@
 					{getEmbeddedDraft}
 					chatLoading={loading}
 					chatStreaming={streaming}
+					onAnnotate={addAnnotation}
 					bind:fullWidth={fullWidthTabs}
 					bind:mainChatActive
 					bind:mainChatStyle
