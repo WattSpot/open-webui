@@ -423,6 +423,8 @@ async def lifespan(app: FastAPI):
         if await create_admin_user(WEBUI_ADMIN_EMAIL, WEBUI_ADMIN_PASSWORD, WEBUI_ADMIN_NAME):
             # Disable signup since we now have an admin
             await Config.upsert({'ui.enable_signup': False})
+        if not await Users.has_users():
+            raise RuntimeError('Configured administrator bootstrap failed; refusing an unowned instance')
 
     if SAFE_MODE:
         await Functions.deactivate_all_functions()
@@ -2468,6 +2470,7 @@ async def get_app_config(request: Request):
         'memories.enable',
         'subagents.enable',
         'ui.default_models',
+        'ui.default_agent_provider',
         'ui.default_pinned_models',
         'ui.default_interface_settings',
         'ui.visibility',
@@ -2602,6 +2605,7 @@ async def get_app_config(request: Request):
                 # Availability is checked by the client, against the model list it loads.
                 'default_models': ','.join(group_defaults) if group_defaults else config.get('ui.default_models'),
                 'fallback_default_models': config.get('ui.default_models'),
+                'default_agent_provider': config.get('ui.default_agent_provider'),
                 'default_pinned_models': config.get('ui.default_pinned_models'),
                 'default_prompt_suggestions': config.get('ui.prompt_suggestions'),
                 'default_prompt_suggestions_i18n': config.get('ui.prompt_suggestions_i18n'),
